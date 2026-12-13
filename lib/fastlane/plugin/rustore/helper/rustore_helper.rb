@@ -1,6 +1,10 @@
+require 'base64'
+require 'date'
+require 'faraday'
+require 'faraday/follow_redirects'
+require 'faraday/multipart'
 require 'fastlane_core/ui/ui'
-require 'digest'
-require 'json'
+require 'openssl'
 
 module Fastlane
   UI = FastlaneCore::UI unless Fastlane.const_defined?(:UI)
@@ -8,34 +12,30 @@ module Fastlane
   module Helper
     class RustoreHelper
       def self.connection
-        require 'faraday'
-        require 'faraday_middleware'
-
-        options = {
-          url: "https://public-api.rustore.ru"
-        }
-
-        logger = Logger.new($stderr)
-        if ENV['DEBUG']
-          logger.level = Logger::DEBUG
-        else
-          logger.level = Logger::ERROR
-        end
-        Faraday.new(options) do |builder|
+        Faraday.new(url: "https://public-api-m.rustore.ru") do |builder|
           builder.request(:multipart)
           builder.request(:json)
           builder.request(:url_encoded)
           builder.response(:json, content_type: /\bjson$/)
-          builder.response(:logger, logger)
-          builder.use(FaradayMiddleware::FollowRedirects)
+          builder.response(:follow_redirects)
           builder.adapter(:net_http)
         end
       end
 
+      def self.response_body(response, operation)
+        data = response.body
+        return data["body"] if response.success? && data.kind_of?(Hash) && data["code"] == "OK"
+
+        message = data["message"] if data.kind_of?(Hash)
+        request_id = response.headers["x-request-id"]
+        details = ["RuStore #{operation} (HTTP #{response.status})", message, request_id].compact.join(" — ")
+        UI.user_error!(details)
+      end
+
       def self.rsa_sign(timestamp, key_id, private_key)
-        key = OpenSSL::PKey::RSA.new("-----BEGIN RSA PRIVATE KEY-----\n#{private_key}\n-----END RSA PRIVATE KEY-----")
+        key = OpenSSL::PKey::RSA.new(Base64.decode64(private_key))
         signature = key.sign(OpenSSL::Digest.new('SHA512'), key_id + timestamp)
-        Base64.encode64(signature)
+        Base64.strict_encode64(signature)
       end
 
       def self.get_token(key_id:, private_key:)
@@ -46,71 +46,111 @@ module Fastlane
           req.body = { keyId: key_id, timestamp: timestamp, signature: signature }
         end
 
-        UI.message("Debug: response #{response.body}") if ENV['DEBUG']
-
-        response.body["body"]["jwe"]
+        body = response_body(response, "авторизация")
+        token = body["jwe"] if body.kind_of?(Hash)
+        UI.user_error!("RuStore не вернул токен") unless token.kind_of?(String) && !token.empty?
+        token
       end
 
-      def self.create_draft(token, package_name, publish_type, changelog_path)
-        changelog = ''
-        unless changelog_path.nil?
-          changelog_data = File.read(changelog_path)
-          if changelog_data.length > 500
-            UI.user_error!("Файл 'Что нового?' содержит более 500 символов")
-            return
-          else
-            changelog = changelog_data
-          end
+      def self.read_changelog(path)
+        changelog = File.read(path)
+        UI.user_error!("Файл 'Что нового?' содержит более 500 символов") if changelog.length > 500
+        changelog
+      end
+
+      def self.drafts(token, package_name)
+        response = connection.get("/public/v1/application/#{package_name}/version") do |req|
+          req.headers['Public-Token'] = token
+          req.params['versionStatuses'] = 'DRAFT'
+        end
+        body = response_body(response, "список черновиков")
+        drafts = body["content"] if body.kind_of?(Hash)
+        UI.user_error!("RuStore не вернул список черновиков") unless drafts.kind_of?(Array)
+        drafts
+      end
+
+      def self.create_draft(token, package_name, publish_type, changelog_path, draft_only: false, developer_contacts: nil)
+        if draft_only && !drafts(token, package_name).empty?
+          UI.user_error!("У #{package_name} уже есть черновик")
         end
 
+        changelog = read_changelog(changelog_path) if changelog_path
         url = "/public/v1/application/#{package_name}/version"
         response = connection.post(url) do |req|
           req.headers['Public-Token'] = token
-          req.body = {}
-          req.body['publishType'] = publish_type unless publish_type.nil?
-          req.body['whatsNew'] = changelog unless changelog_path.nil?
+          req.body = { publishType: publish_type, whatsNew: changelog, developerContacts: developer_contacts }.compact
         end
 
-        UI.message("Debug: response #{response.body}") if ENV['DEBUG']
-        if response.body["body"]
-          # Если черновика не было, и мы создали новый, здесь будет draftId
-          return response.body["body"]
-        elsif response.body["message"] # when received response.body["code"]: "ERROR"
-          # Если черновик уже существовал, в message будет ошибка вида
-          # "You already have draft version with ID = XXXXXXXXXX", откуда достаем ID существующего черновика.
-          return response.body["message"].scan(/\d+/).first
-        else
-          raise "Couldn't get draftId from RuStore"
-        end
+        existing = existing_draft_id(response.body) unless draft_only
+        return existing if existing
+
+        id = response_body(response, "создание черновика")
+        UI.user_error!("RuStore не вернул корректный ID черновика") unless id.kind_of?(Integer) && id.positive?
+        id
       end
 
-      def self.upload_app(token, draft_id, is_hms, file_path, package_name, is_aab)
-        urlEnd = "aab"
-        mime = "application/x-authorware-bin"
-        unless is_aab
-          urlEnd = "apk"
-          mime = "application/vnd.android.package-archive"
-          apk_type = "Unknown"
-          is_main = true
-        end
-        url = "/public/v1/application/#{package_name}/version/#{draft_id}/#{urlEnd}"
-        payload = {}
-        payload[:file] = Faraday::Multipart::FilePart.new(file_path, mime)
+      def self.existing_draft_id(data)
+        return unless data.kind_of?(Hash) && data["code"].to_s.casecmp?("error")
 
-        response = connection.post(url) do |req|
+        id = data["message"].to_s[/\AYou already have draft version with ID = ([1-9]\d*)\z/, 1]
+        id.to_i if id
+      end
+
+      def self.upload_app(token, draft_id, file_path, package_name, aab:)
+        extension = aab ? "aab" : "apk"
+        mime = aab ? "application/octet-stream" : "application/vnd.android.package-archive"
+        url = "/public/v1/application/#{package_name}/version/#{draft_id}/#{extension}"
+        response = File.open(file_path, 'rb') do |file|
+          connection.post(url) do |req|
+            req.headers['Public-Token'] = token
+            req.options.read_timeout = 300
+            req.options.write_timeout = 300
+            unless aab
+              req.params['servicesType'] = "Unknown"
+              req.params['isMainApk'] = true
+            end
+            req.body = { file: Faraday::Multipart::FilePart.new(file, mime, File.basename(file_path)) }
+          end
+        end
+        response_body(response, "загрузка #{extension} в черновик #{draft_id}")
+      end
+
+      def self.wait_for_version_code(token, package_name, draft_id, expected_code)
+        # RuStore can finish processing the file after the upload connection closes.
+        13.times do |attempt|
+          sleep(10) unless attempt.zero?
+          draft = drafts(token, package_name).find { |v| v["versionId"] == draft_id && v["versionStatus"] == "DRAFT" }
+          next unless draft
+
+          code = Integer(draft["versionCode"].to_s, 10, exception: false)
+          next unless code&.positive?
+
+          return draft if code == expected_code
+
+          UI.user_error!("В черновике #{draft_id} versionCode=#{code}, ожидался #{expected_code}")
+        end
+        UI.user_error!("RuStore не подтвердил versionCode=#{expected_code} в черновике #{draft_id}. Проверьте его перед повторной загрузкой")
+      end
+
+      def self.version_details(token, package_name, version_id)
+        response = connection.get("/public/v2/application/#{package_name}/version/#{version_id}") do |req|
           req.headers['Public-Token'] = token
-          req.params['servicesType'] = apk_type unless apk_type.nil?
-          req.params['isMainApk'] = is_main unless is_main.nil?
-          req.body = payload
         end
-        error_message = response.body['message'].to_s
-
-        hasError = response.body["code"] == "ERROR"
-        if hasError
-          raise "Could not upload file #{file_path} to #{url}: #{error_message}"
+        version = response_body(response, "чтение версии #{version_id}")
+        unless version.kind_of?(Hash) && version["versionId"] == version_id
+          UI.user_error!("RuStore не подтвердил ID версии #{version_id}")
         end
+        version
+      end
 
-        UI.message("Debug: response #{response.body}") if ENV['DEBUG']
+      def self.delete_draft(token, package_name, draft_id)
+        draft = version_details(token, package_name, draft_id)
+        UI.user_error!("Версия #{draft_id} не является черновиком") unless draft["versionStatus"] == "DRAFT"
+
+        response = connection.delete("/public/v1/application/#{package_name}/version/#{draft_id}") do |req|
+          req.headers['Public-Token'] = token
+        end
+        response_body(response, "удаление черновика #{draft_id}")
       end
 
       def self.commit_version(token, draft_id, package_name)
@@ -119,7 +159,7 @@ module Fastlane
           req.headers['Public-Token'] = token
         end
 
-        UI.message("Debug: response #{response.body}") if ENV['DEBUG']
+        response_body(response, "отправка версии #{draft_id} на модерацию")
       end
     end
   end

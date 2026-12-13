@@ -1,9 +1,10 @@
 ---
 require:
 - rubocop/require_tools
+plugins:
 - rubocop-performance
 AllCops:
-  TargetRubyVersion: 2.6
+  TargetRubyVersion: 3.3
   NewCops: enable
   Include:
   - "**/*.rb"
@@ -18,6 +19,11 @@ AllCops:
   - "**/lib/assets/MatchfileTemplate"
   - "**/spec/fixtures/broken_files/broken_file.rb"
   - "**/*.provisionprofile"
+Gemspec/DevelopmentDependencies:
+  EnforcedStyle: gemspec
+# Publishing uses RubyGems Trusted Publishing via GitHub Actions.
+Gemspec/RequireMFA:
+  Enabled: false
 Lint/ErbNewArguments:
   Enabled: false
 Style/SlicingWithRange:
@@ -133,7 +139,7 @@ Lint/UnusedMethodArgument:
 Lint/ParenthesesAsGroupedExpression:
   Exclude:
   - "**/spec/**/*"
-Naming/PredicateName:
+Naming/PredicatePrefix:
   Enabled: false
 Style/PerlBackrefs:
   Enabled: false
@@ -164,7 +170,7 @@ Style/CollectionMethods:
   Enabled: false
 Style/MethodCallWithArgsParentheses:
   Enabled: true
-  IgnoredMethods:
+  AllowedMethods:
   - require
   - require_relative
   - fastlane_require

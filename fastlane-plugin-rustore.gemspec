@@ -13,25 +13,24 @@ Gem::Specification.new do |spec|
   spec.license       = "MIT"
 
   spec.files         = Dir["lib/**/*"] + %w(README.md LICENSE)
-  spec.test_files    = spec.files.grep(%r{^(test|spec|features)/})
   spec.require_paths = ['lib']
 
-  spec.required_ruby_version = '>= 2.6'
+  spec.required_ruby_version = '>= 3.3'
 
-  # Don't add a dependency to fastlane or fastlane_re
-  # since this would cause a circular dependency
+  spec.add_dependency('base64', '~> 0.3')
+  spec.add_dependency('faraday', '~> 2.16')
+  spec.add_dependency('faraday-follow_redirects', '~> 0.5')
+  spec.add_dependency('faraday-multipart', '~> 1.2')
+  spec.add_dependency('logger', '~> 1.7')
 
-  # spec.add_dependency 'your-dependency', '~> 1.0.0'
-
-  spec.add_development_dependency('bundler')
-  spec.add_development_dependency('pry')
-  spec.add_development_dependency('rake')
-  spec.add_development_dependency('rspec')
-  spec.add_development_dependency('rspec_junit_formatter')
-  spec.add_development_dependency('rubocop', '1.12.1')
-  spec.add_development_dependency('rubocop-performance')
-  spec.add_development_dependency('rubocop-require_tools')
-  spec.add_development_dependency('simplecov')
-  spec.add_development_dependency('fastlane', '>= 2.137.0')
-
+  spec.add_development_dependency('bundler', '~> 4.1')
+  spec.add_development_dependency('fastlane', '~> 2.243')
+  spec.add_development_dependency('pry', '~> 0.16')
+  spec.add_development_dependency('rake', '~> 13.4')
+  spec.add_development_dependency('rspec', '~> 3.13')
+  spec.add_development_dependency('rspec_junit_formatter', '~> 0.8')
+  spec.add_development_dependency('rubocop', '~> 1.93')
+  spec.add_development_dependency('rubocop-performance', '~> 1.27')
+  spec.add_development_dependency('rubocop-require_tools', '~> 0.3')
+  spec.add_development_dependency('simplecov', '~> 1.3')
 end
