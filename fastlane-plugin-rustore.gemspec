@@ -19,7 +19,6 @@ Gem::Specification.new do |spec|
 
   spec.add_dependency('base64', '~> 0.3')
   spec.add_dependency('faraday', '~> 2.16')
-  spec.add_dependency('faraday-follow_redirects', '~> 0.5')
   spec.add_dependency('faraday-multipart', '~> 1.2')
   spec.add_dependency('logger', '~> 1.7')
 

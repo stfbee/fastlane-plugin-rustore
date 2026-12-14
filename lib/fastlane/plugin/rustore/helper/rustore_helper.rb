@@ -1,9 +1,9 @@
 require 'base64'
 require 'date'
 require 'faraday'
-require 'faraday/follow_redirects'
 require 'faraday/multipart'
 require 'fastlane_core/ui/ui'
+require 'json'
 require 'openssl'
 
 module Fastlane
@@ -15,27 +15,49 @@ module Fastlane
         Faraday.new(url: "https://public-api-m.rustore.ru") do |builder|
           builder.request(:multipart)
           builder.request(:json)
-          builder.request(:url_encoded)
-          builder.response(:json, content_type: /\bjson$/)
-          builder.response(:follow_redirects)
+          builder.options.open_timeout = 15
+          builder.options.timeout = 30
           builder.adapter(:net_http)
         end
       end
 
-      def self.response_body(response, operation)
-        data = response.body
-        return data["body"] if response.success? && data.kind_of?(Hash) && data["code"] == "OK"
+      def self.parse_json(body)
+        JSON.parse(body.to_s)
+      rescue JSON::ParserError
+        nil
+      end
 
-        message = data["message"] if data.kind_of?(Hash)
-        request_id = response.headers["x-request-id"]
-        details = ["RuStore #{operation} (HTTP #{response.status})", message, request_id].compact.join(" — ")
-        UI.user_error!(details)
+      def self.response_body(response, operation)
+        data = parse_json(response.body)
+        response_error(response, operation, "Некорректный JSON") unless data.kind_of?(Hash)
+        unless response.success? && data["code"] == "OK"
+          response_error(response, operation, data["message"].kind_of?(String) ? data["message"] : nil)
+        end
+        body = data["body"]
+        response_error(response, operation, "Отсутствуют обязательные поля ответа") if block_given? && !yield(body)
+        body
+      end
+
+      def self.response_error(response, operation, message)
+        request_id = response.headers["x-request-id"].to_s
+        request_id = nil unless request_id.match?(/\A[\w.-]{1,128}\z/)
+        # Never echo the authentication response or a reflected credential.
+        message = "Ошибка авторизации или некорректный ответ" if response.env.url.path == "/public/auth/"
+        if message
+          token = response.env.request_headers['Public-Token'].to_s
+          message = message.gsub(token, '[REDACTED]') unless token.empty?
+          message = message.gsub(/[[:cntrl:]]/, ' ').gsub(%r{[a-zA-Z0-9+_/=.-]{40,}}, '[REDACTED]')[0, 400]
+          message = '[REDACTED]' if message.match?(/public-token|authorization|jwe|signature|private[_ -]?key/i)
+        end
+        UI.user_error!(["RuStore #{operation} (HTTP #{response.status})", message, request_id].compact.join(" — "))
       end
 
       def self.rsa_sign(timestamp, key_id, private_key)
         key = OpenSSL::PKey::RSA.new(Base64.decode64(private_key))
         signature = key.sign(OpenSSL::Digest.new('SHA512'), key_id + timestamp)
         Base64.strict_encode64(signature)
+      rescue OpenSSL::OpenSSLError, ArgumentError
+        raise FastlaneCore::Interface::FastlaneError.new, "RuStore не удалось подписать запрос. Проверьте закрытый RSA-ключ в Base64", cause: nil
       end
 
       def self.get_token(key_id:, private_key:)
@@ -46,10 +68,10 @@ module Fastlane
           req.body = { keyId: key_id, timestamp: timestamp, signature: signature }
         end
 
-        body = response_body(response, "авторизация")
-        token = body["jwe"] if body.kind_of?(Hash)
-        UI.user_error!("RuStore не вернул токен") unless token.kind_of?(String) && !token.empty?
-        token
+        body = response_body(response, "авторизация") do |value|
+          value.kind_of?(Hash) && value["jwe"].kind_of?(String) && !value["jwe"].strip.empty?
+        end
+        body["jwe"]
       end
 
       def self.read_changelog(path)
@@ -58,15 +80,21 @@ module Fastlane
         changelog
       end
 
-      def self.drafts(token, package_name)
+      def self.versions(token, package_name, filter, operation)
         response = connection.get("/public/v1/application/#{package_name}/version") do |req|
           req.headers['Public-Token'] = token
-          req.params['versionStatuses'] = 'DRAFT'
+          req.params.update(filter)
         end
-        body = response_body(response, "список черновиков")
-        drafts = body["content"] if body.kind_of?(Hash)
-        UI.user_error!("RuStore не вернул список черновиков") unless drafts.kind_of?(Array)
-        drafts
+        body = response_body(response, operation) do |value|
+          value.kind_of?(Hash) && value["content"].kind_of?(Array) && value["content"].all? do |item|
+            item.kind_of?(Hash) && item["versionId"].kind_of?(Integer) && item["versionId"].positive?
+          end
+        end
+        body["content"]
+      end
+
+      def self.drafts(token, package_name)
+        versions(token, package_name, { versionStatuses: 'DRAFT' }, "список черновиков")
       end
 
       def self.create_draft(token, package_name, publish_type, changelog_path, draft_only: false, developer_contacts: nil)
@@ -81,19 +109,7 @@ module Fastlane
           req.body = { publishType: publish_type, whatsNew: changelog, developerContacts: developer_contacts }.compact
         end
 
-        existing = existing_draft_id(response.body) unless draft_only
-        return existing if existing
-
-        id = response_body(response, "создание черновика")
-        UI.user_error!("RuStore не вернул корректный ID черновика") unless id.kind_of?(Integer) && id.positive?
-        id
-      end
-
-      def self.existing_draft_id(data)
-        return unless data.kind_of?(Hash) && data["code"].to_s.casecmp?("error")
-
-        id = data["message"].to_s[/\AYou already have draft version with ID = ([1-9]\d*)\z/, 1]
-        id.to_i if id
+        response_body(response, "создание черновика") { |id| id.kind_of?(Integer) && id.positive? }
       end
 
       def self.upload_app(token, draft_id, file_path, package_name, aab:)
@@ -136,11 +152,9 @@ module Fastlane
         response = connection.get("/public/v2/application/#{package_name}/version/#{version_id}") do |req|
           req.headers['Public-Token'] = token
         end
-        version = response_body(response, "чтение версии #{version_id}")
-        unless version.kind_of?(Hash) && version["versionId"] == version_id
-          UI.user_error!("RuStore не подтвердил ID версии #{version_id}")
+        response_body(response, "чтение версии #{version_id}") do |version|
+          version.kind_of?(Hash) && version["versionId"] == version_id && version["versionStatus"].kind_of?(String)
         end
-        version
       end
 
       def self.delete_draft(token, package_name, draft_id)
