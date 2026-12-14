@@ -122,7 +122,7 @@ module Fastlane
         response_body(response, "создание черновика") { |id| id.kind_of?(Integer) && id.positive? }
       end
 
-      def self.upload_app(token, draft_id, file_path, package_name, aab:)
+      def self.upload_app(token, draft_id, file_path, package_name, aab:, hms: false)
         extension = aab ? "aab" : "apk"
         mime = aab ? "application/octet-stream" : "application/vnd.android.package-archive"
         url = "/public/v1/application/#{package_name}/version/#{draft_id}/#{extension}"
@@ -132,13 +132,13 @@ module Fastlane
             req.options.read_timeout = 300
             req.options.write_timeout = 300
             unless aab
-              req.params['servicesType'] = "Unknown"
-              req.params['isMainApk'] = true
+              req.params['servicesType'] = hms ? "HMS" : "Unknown"
+              req.params['isMainApk'] = !hms
             end
             req.body = { file: Faraday::Multipart::FilePart.new(file, mime, File.basename(file_path)) }
           end
         end
-        response_body(response, "загрузка #{extension} в черновик #{draft_id}")
+        response_body(response, "загрузка #{hms ? 'HMS APK' : extension} в черновик #{draft_id}")
       end
 
       def self.poll_version

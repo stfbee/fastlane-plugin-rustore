@@ -17,6 +17,7 @@ module Fastlane
         @expected_code = params[:expected_version_code]
         @draft_only = params[:draft_only]
         @file = params[:aab] || params[:gms_apk]
+        @hms = params[:hms_apk]
         validate_options
         @metadata = metadata
       end
@@ -47,20 +48,27 @@ module Fastlane
         if @expected_code && !@expected_code.positive?
           UI.user_error!("expected_version_code должен быть положительным")
         end
-        @id ? validate_resume : validate_file
+        @id ? validate_resume : validate_files
       end
 
       def validate_resume
         UI.user_error!("Для draft_id нужен положительный ID и expected_version_code") unless @id.positive? && @expected_code
-        UI.user_error!("При draft_id не указывайте aab или gms_apk. Используется уже загруженный файл") if @file
+        UI.user_error!("При draft_id не указывайте пути к файлам. Используются уже загруженные файлы") if @file || @hms
       end
 
-      def validate_file
+      def validate_files
         UI.user_error!("Укажите только один файл aab или gms_apk") if [@params[:aab], @params[:gms_apk]].compact.size > 1
-        extension = @params[:aab] ? '.aab' : '.apk'
-        size = File.size?(@file.to_s)
-        unless File.extname(@file.to_s).downcase == extension && File.file?(@file) && File.readable?(@file) && size
-          UI.user_error!("Укажите доступный непустой файл aab или gms_apk с правильным расширением")
+        validate_file(@file, @params[:aab] ? '.aab' : '.apk', 'aab или gms_apk')
+        return unless @hms
+
+        validate_file(@hms, '.apk', 'hms_apk')
+        UI.user_error!("hms_apk должен отличаться от основного файла") if File.identical?(@file, @hms)
+      end
+
+      def validate_file(path, extension, option)
+        size = File.size?(path.to_s)
+        unless File.extname(path.to_s).downcase == extension && File.file?(path) && File.readable?(path) && size
+          UI.user_error!("Укажите доступный непустой файл #{option} с правильным расширением")
         end
         UI.user_error!("Размер файла превышает 5 ГБ") if size > MAX_FILE_SIZE
       end
@@ -101,9 +109,7 @@ module Fastlane
           upload(token_for("загрузка файла"))
         end
 
-        if @expected_code || !@draft_only
-          RustoreHelper.wait_for_version_code(token_for("проверка versionCode"), @package, @id, @expected_code)
-        end
+        finish_upload
         return @id if @draft_only
 
         verify_metadata
@@ -112,6 +118,14 @@ module Fastlane
         yield(@id, status)
         UI.user_error!("RuStore отклонил отправку версии #{@id} или вернул неожиданный статус #{status}") unless SUBMITTED.include?(status)
         @id
+      end
+
+      def finish_upload
+        if @expected_code || @hms || !@draft_only
+          RustoreHelper.wait_for_version_code(token_for("проверка versionCode"), @package, @id, @expected_code)
+        end
+        # A matching versionCode only confirms the main package, never the additional APK.
+        RustoreHelper.upload_app(token_for("загрузка HMS APK"), @id, @hms, @package, aab: false, hms: true) if @hms
       end
 
       def verify_metadata

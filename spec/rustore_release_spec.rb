@@ -36,6 +36,57 @@ describe Fastlane::Actions::RustoreAction, 'CI' do
 
   after { artifact.close! }
 
+  context 'with an additional HMS APK' do
+    let(:hms) { Tempfile.new(['huawei', '.apk']) }
+
+    before do
+      hms.write('huawei build')
+      hms.flush
+      params[:hms_apk] = hms.path
+    end
+
+    after { hms.close! }
+
+    it 'keeps the legacy action and uploads the additional APK after the main file' do
+      stubs.get(versions) { ok(content: []) }
+      stubs.post(versions) { ok(42) }
+      uploads = []
+      stubs.post("#{versions}/42/apk?isMainApk=true&servicesType=Unknown") do |env|
+        expect(env.body.read).to include('artifact')
+        uploads << :main
+        ok(nil)
+      end
+      stubs.get(versions) { ok(content: [draft]) }
+      stubs.post("#{versions}/42/apk?isMainApk=false&servicesType=HMS") do |env|
+        expect(env.body.read).to include('huawei build')
+        uploads << :hms
+        ok(nil)
+      end
+      legacy = Fastlane::Actions::RustorePublishAction
+      config = FastlaneCore::Configuration.create(legacy.available_options, params.merge(draft_only: true))
+      expect(legacy.run(config)).to eq(42)
+      expect(uploads).to eq([:main, :hms])
+      stubs.verify_stubbed_calls
+    end
+
+    it 'does not infer HMS success from the main versionCode after a timeout' do
+      allow(helper).to receive(:create_draft).and_return(42)
+      stubs.post("#{versions}/42/apk?isMainApk=true&servicesType=Unknown") { ok(nil) }
+      stubs.get(versions) { ok(content: [draft]) }
+      stubs.post("#{versions}/42/apk?isMainApk=false&servicesType=HMS") { raise Faraday::TimeoutError }
+      expect(helper).not_to receive(:commit_version)
+      expect { described_class.run(params) }.to raise_error(/42.*HMS APK/)
+      stubs.verify_stubbed_calls
+    end
+
+    it 'rejects invalid HMS combinations before authentication' do
+      expect(helper).not_to receive(:get_token)
+      [{ gms_apk: nil }, { hms_apk: artifact.path }, { hms_apk: 'missing.apk' }, { gms_apk: nil, draft_id: 42 }].each do |override|
+        expect { described_class.run(params.merge(override)) }.to raise_error(FastlaneCore::Interface::FastlaneError)
+      end
+    end
+  end
+
   it 'rejects invalid options before authentication' do
     expect(helper).not_to receive(:get_token)
     [
