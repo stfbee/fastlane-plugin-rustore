@@ -1,5 +1,4 @@
 require 'time'
-require 'tmpdir'
 require_relative 'rustore_helper'
 
 module Fastlane
@@ -24,12 +23,7 @@ module Fastlane
       end
 
       def run(&report)
-        # Shared CI runners also need a concurrency group per package.
-        path = File.join(Dir.tmpdir, "fastlane-rustore-#{@package}.lock")
-        File.open(path, File::RDWR | File::CREAT, 0o600) do |lock|
-          UI.user_error!("Уже выполняется загрузка для #{@package}") unless lock.flock(File::LOCK_EX | File::LOCK_NB)
-          process_version(&report)
-        end
+        RustoreHelper.with_package_lock(@package) { process_version(&report) }
       rescue Faraday::Error => e
         location = [@package, @id].compact.join("/")
         message = "RuStore #{location}, #{@operation} — #{e.class}. Проверьте состояние версии перед повторным запуском"
@@ -39,18 +33,22 @@ module Fastlane
       private
 
       def validate_options
-        unless @package.to_s.match?(/\A[a-zA-Z]\w*(?:\.[a-zA-Z]\w*)+\z/)
-          UI.user_error!("Некорректный package_name")
-        end
+        RustoreHelper.validate_package(@package)
         type = @params[:publish_type]
         unless (@draft_only && type.nil?) || %w[MANUAL INSTANTLY DELAYED].include?(type)
           UI.user_error!("Укажите publish_type MANUAL, INSTANTLY или DELAYED")
         end
         validate_publication_date
+        validate_rollout(type) unless @params[:partial_value].nil?
         if @expected_code && !@expected_code.positive?
           UI.user_error!("expected_version_code должен быть положительным")
         end
         @id ? validate_resume : validate_files
+      end
+
+      def validate_rollout(type)
+        RustoreHelper.validate_percentage(@params[:partial_value])
+        UI.user_error!("partial_value требует MANUAL или INSTANTLY") unless %w[MANUAL INSTANTLY].include?(type)
       end
 
       def validate_publication_date
@@ -105,7 +103,7 @@ module Fastlane
       def metadata
         changelog = RustoreHelper.read_changelog(@params[:changelog_path]) if @params[:changelog_path]
         { 'publishType' => @params[:publish_type], 'publishDateTime' => @params[:publish_date_time],
-          'whatsNew' => changelog, 'developerContacts' => developer_contacts }.compact
+          'partialValue' => @params[:partial_value], 'whatsNew' => changelog, 'developerContacts' => developer_contacts }.compact
       end
 
       def token_for(operation)

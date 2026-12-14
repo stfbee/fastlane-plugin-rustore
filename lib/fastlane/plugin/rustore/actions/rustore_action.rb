@@ -20,14 +20,19 @@ module Fastlane
       end
 
       def self.run(params)
+        reset_version
+        Helper::RustoreRelease.new(params).run { |id, status| report_version(params[:package_name], id, status) }
+      end
+
+      def self.reset_version
         Actions.lane_context[SharedValues::RUSTORE_VERSION_ID] = nil
         Actions.lane_context[SharedValues::RUSTORE_VERSION_STATUS] = nil
-        release = Helper::RustoreRelease.new(params)
-        release.run do |id, status|
-          Actions.lane_context[SharedValues::RUSTORE_VERSION_ID] = id
-          Actions.lane_context[SharedValues::RUSTORE_VERSION_STATUS] = status
-          UI.message("RuStore #{params[:package_name]}, версия #{id}, статус #{status}")
-        end
+      end
+
+      def self.report_version(package, id, status)
+        Actions.lane_context[SharedValues::RUSTORE_VERSION_ID] = id
+        Actions.lane_context[SharedValues::RUSTORE_VERSION_STATUS] = status
+        UI.message("RuStore #{package}, версия #{id}, статус #{status}")
       end
 
       def self.output
@@ -41,7 +46,7 @@ module Fastlane
         "ID версии в RuStore"
       end
 
-      def self.available_options
+      def self.credentials
         [
           FastlaneCore::ConfigItem.new(key: :package_name,
                                        env_name: "RUSTORE_PACKAGE_NAME",
@@ -55,7 +60,20 @@ module Fastlane
                                        env_name: "RUSTORE_PRIVATE_KEY",
                                        description: "приватный ключ в русторе",
                                        sensitive: true,
-                                       optional: false),
+                                       optional: false)
+        ]
+      end
+
+      def self.partial_value_option
+        FastlaneCore::ConfigItem.new(key: :partial_value,
+                                     description: "Доля пользователей в процентах (5, 10, 25, 50, 75 или 100)",
+                                     type: Integer,
+                                     optional: true)
+      end
+
+      def self.available_options
+        credentials + [
+          partial_value_option,
           FastlaneCore::ConfigItem.new(key: :draft_only,
                                        env_name: "RUSTORE_DRAFT_ONLY",
                                        description: "Оставить черновик без отправки на модерацию",

@@ -5,12 +5,34 @@ require 'faraday/multipart'
 require 'fastlane_core/ui/ui'
 require 'json'
 require 'openssl'
+require 'tmpdir'
 
 module Fastlane
   UI = FastlaneCore::UI unless Fastlane.const_defined?(:UI)
 
   module Helper
     class RustoreHelper
+      ROLLOUT_PERCENTAGES = [5, 10, 25, 50, 75, 100].freeze
+
+      def self.validate_package(package)
+        UI.user_error!("Некорректный package_name") unless package.to_s.match?(/\A[a-zA-Z]\w*(?:\.[a-zA-Z]\w*)+\z/)
+      end
+
+      def self.validate_percentage(value)
+        unless value.kind_of?(Integer) && ROLLOUT_PERCENTAGES.include?(value)
+          UI.user_error!("Укажите partial_value в процентах: #{ROLLOUT_PERCENTAGES.join(', ')}")
+        end
+      end
+
+      # Shared CI runners also need a concurrency group per package.
+      def self.with_package_lock(package)
+        path = File.join(Dir.tmpdir, "fastlane-rustore-#{package}.lock")
+        File.open(path, File::RDWR | File::CREAT, 0o600) do |lock|
+          UI.user_error!("Уже выполняется загрузка для #{package}") unless lock.flock(File::LOCK_EX | File::LOCK_NB)
+          yield
+        end
+      end
+
       def self.connection
         Faraday.new(url: "https://public-api-m.rustore.ru") do |builder|
           builder.request(:multipart)
@@ -183,6 +205,21 @@ module Fastlane
           req.headers['Public-Token'] = token
         end
         response_body(response, "удаление черновика #{draft_id}")
+      end
+
+      def self.publish_version(token, package_name, id)
+        response = connection.post("/public/v1/application/#{package_name}/version/#{id}/publish") do |req|
+          req.headers['Public-Token'] = token
+        end
+        response_body(response, "публикация версии #{id}")
+      end
+
+      def self.update_rollout(token, package_name, id, percentage)
+        response = connection.post("/public/v1/application/#{package_name}/version/#{id}/publish-settings") do |req|
+          req.headers['Public-Token'] = token
+          req.body = { partialValue: percentage }
+        end
+        response_body(response, "изменение процента публикации версии #{id}")
       end
 
       def self.commit_version(token, draft_id, package_name)

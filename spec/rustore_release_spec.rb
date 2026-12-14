@@ -36,6 +36,39 @@ describe Fastlane::Actions::RustoreAction, 'CI' do
 
   after { artifact.close! }
 
+  it 'submits a staged release with the same percentage as the draft' do
+    stubs.get(details) { ok(draft.merge(partialValue: 10)) }
+    stubs.get("#{versions}?versionStatuses=DRAFT") { ok(content: [draft]) }
+    stubs.post("#{versions}/42/commit") { ok(nil) }
+    stubs.get("#{versions}?ids=42") { ok(content: [draft.merge(versionStatus: 'AUTO_CHECK')]) }
+    options = FastlaneCore::Configuration.create(described_class.available_options, resume.merge(partial_value: 10))
+    expect(described_class.run(options)).to eq(42)
+    stubs.verify_stubbed_calls
+  end
+
+  it 'sets the initial rollout percentage for automatic publication and verifies it before submission' do
+    params.merge!(partial_value: 5, publish_type: 'INSTANTLY')
+    stubs.get(versions) { ok(content: []) }
+    stubs.post(versions) do |env|
+      expect(JSON.parse(env.body)).to eq('publishType' => 'INSTANTLY', 'partialValue' => 5)
+      ok(42)
+    end
+    stubs.post("#{versions}/42/apk") { ok(nil) }
+    stubs.get(versions) { ok(content: [draft]) }
+    stubs.get(details) { ok(draft.merge(publishType: 'INSTANTLY', partialValue: 100)) }
+    expect(helper).not_to receive(:commit_version)
+    expect { described_class.run(params) }.to raise_error(/partialValue/)
+    stubs.verify_stubbed_calls
+  end
+
+  it 'rejects unsupported percentages and delayed rollouts before auth' do
+    expect(helper).not_to receive(:get_token)
+    expect { described_class.run(params.merge(partial_value: 20)) }.to raise_error(/partial_value/)
+    date = (Time.now + (3 * 86_400)).iso8601
+    delayed = params.merge(publish_type: 'DELAYED', publish_date_time: date, partial_value: 10)
+    expect { described_class.run(delayed) }.to raise_error(/partial_value/)
+  end
+
   context 'with delayed publication' do
     let(:now) { Time.iso8601('2026-12-14T12:00:00+03:00') }
     let(:date) { '2026-12-16T12:00:00+03:00' }
