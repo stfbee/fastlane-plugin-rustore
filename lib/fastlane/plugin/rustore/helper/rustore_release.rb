@@ -1,3 +1,4 @@
+require 'time'
 require 'tmpdir'
 require_relative 'rustore_helper'
 
@@ -42,13 +43,31 @@ module Fastlane
           UI.user_error!("Некорректный package_name")
         end
         type = @params[:publish_type]
-        unless (@draft_only && type.nil?) || %w[MANUAL INSTANTLY].include?(type)
-          UI.user_error!("Укажите publish_type MANUAL или INSTANTLY")
+        unless (@draft_only && type.nil?) || %w[MANUAL INSTANTLY DELAYED].include?(type)
+          UI.user_error!("Укажите publish_type MANUAL, INSTANTLY или DELAYED")
         end
+        validate_publication_date
         if @expected_code && !@expected_code.positive?
           UI.user_error!("expected_version_code должен быть положительным")
         end
         @id ? validate_resume : validate_files
+      end
+
+      def validate_publication_date
+        value = @params[:publish_date_time]
+        unless @params[:publish_type] == 'DELAYED'
+          UI.user_error!("publish_date_time доступен только для DELAYED") if value
+          return
+        end
+
+        unless value.to_s.match?(/\A\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)\z/)
+          UI.user_error!("Для DELAYED укажите publish_date_time в формате YYYY-MM-DDTHH:MM:SS+03:00")
+        end
+        Date.iso8601(value[0, 10])
+        seconds = Time.iso8601(value) - Time.now
+        UI.user_error!("Для DELAYED укажите дату от 24 часов до 60 дней с момента отправки") unless seconds.between?(86_400, 60 * 86_400)
+      rescue ArgumentError
+        UI.user_error!("Некорректная дата publish_date_time")
       end
 
       def validate_resume
@@ -85,7 +104,8 @@ module Fastlane
 
       def metadata
         changelog = RustoreHelper.read_changelog(@params[:changelog_path]) if @params[:changelog_path]
-        { 'publishType' => @params[:publish_type], 'whatsNew' => changelog, 'developerContacts' => developer_contacts }.compact
+        { 'publishType' => @params[:publish_type], 'publishDateTime' => @params[:publish_date_time],
+          'whatsNew' => changelog, 'developerContacts' => developer_contacts }.compact
       end
 
       def token_for(operation)
@@ -113,6 +133,7 @@ module Fastlane
         return @id if @draft_only
 
         verify_metadata
+        validate_publication_date
         submit(token_for("отправка на модерацию"))
         status = wait_for_submission
         yield(@id, status)
@@ -133,9 +154,17 @@ module Fastlane
         UI.user_error!("Версия #{@id} не является черновиком") unless version["versionStatus"] == "DRAFT"
         @metadata.each do |key, expected|
           actual = version[key]
+          next if key == 'publishDateTime' && same_instant?(expected, actual)
+
           actual = actual.slice(*expected.keys) if key == 'developerContacts' && actual.kind_of?(Hash)
           UI.user_error!("В черновике #{@id} не совпадает поле #{key}") unless expected == actual
         end
+      end
+
+      def same_instant?(expected, actual)
+        actual.kind_of?(String) && Time.iso8601(expected) == Time.iso8601(actual)
+      rescue ArgumentError
+        false
       end
 
       def upload(upload_token)

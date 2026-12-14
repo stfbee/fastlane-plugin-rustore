@@ -36,6 +36,49 @@ describe Fastlane::Actions::RustoreAction, 'CI' do
 
   after { artifact.close! }
 
+  context 'with delayed publication' do
+    let(:now) { Time.iso8601('2026-12-14T12:00:00+03:00') }
+    let(:date) { '2026-12-16T12:00:00+03:00' }
+
+    before do
+      allow(Time).to receive(:now).and_return(now)
+      params.merge!(publish_type: 'DELAYED', publish_date_time: date)
+    end
+
+    it 'sends a timestamp and compares instants across zones before submission' do
+      stubs.get(versions) { ok(content: []) }
+      stubs.post(versions) do |env|
+        expect(JSON.parse(env.body)).to eq('publishType' => 'DELAYED', 'publishDateTime' => date)
+        ok(42)
+      end
+      stubs.post("#{versions}/42/apk") { ok(nil) }
+      stubs.get(versions) { ok(content: [draft]) }
+      stubs.get(details) { ok(draft.merge(publishType: 'DELAYED', publishDateTime: '2026-12-16T09:00:00.000Z')) }
+      stubs.post("#{versions}/42/commit") { ok(nil) }
+      stubs.get("#{versions}?ids=42") { ok(content: [draft.merge(versionStatus: 'AUTO_CHECK')]) }
+      expect(described_class.run(params)).to eq(42)
+      stubs.verify_stubbed_calls
+    end
+
+    it 'rejects missing dates, local times, invalid dates and times outside the window before auth' do
+      expect(helper).not_to receive(:get_token)
+      [nil, '2026-12-16T12:00:00', '2026-12-32T12:00:00Z', '2026-12-15T08:59:59Z', '2027-02-12T09:00:01Z'].each do |value|
+        expect { described_class.run(params.merge(publish_date_time: value)) }.to raise_error(FastlaneCore::Interface::FastlaneError)
+      end
+      expect { described_class.run(params.merge(publish_type: 'MANUAL')) }.to raise_error(/только для DELAYED/)
+    end
+
+    it 'rechecks the minimum delay before submitting a draft' do
+      stubs.get(details) { ok(draft.merge(publishType: 'DELAYED', publishDateTime: date)) }
+      stubs.get(versions) do
+        allow(Time).to receive(:now).and_return(now + 86_401)
+        ok(content: [draft])
+      end
+      expect(helper).not_to receive(:commit_version)
+      expect { described_class.run(resume) }.to raise_error(/24 часов/)
+    end
+  end
+
   context 'with an additional HMS APK' do
     let(:hms) { Tempfile.new(['huawei', '.apk']) }
 
