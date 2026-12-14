@@ -178,4 +178,35 @@ describe Fastlane::Actions::RustoreAction, 'CI' do
     stubs.post("#{versions}/42/commit") { [200, headers, '{"code":"error","message":"Rejected"}'] }
     expect { described_class.run(resume) }.to raise_error(/42.*HTTP 200.*Rejected.*trace-1234/)
   end
+
+  it 'reads the exact version after losing the commit response and never submits twice' do
+    ready
+    calls = 0
+    stubs.post("#{versions}/42/commit") do
+      calls += 1
+      raise Faraday::ConnectionFailed
+    end
+    stubs.get("#{versions}?ids=42") { ok(content: [draft.merge(versionId: 43, versionStatus: 'ACTIVE')]) }
+    stubs.get("#{versions}?ids=42") { ok(content: [draft.merge(versionStatus: 'TAKEN_FOR_MODERATION')]) }
+    expect(described_class.run(resume)).to eq(42)
+    expect(calls).to eq(1)
+    expect(context[:RUSTORE_VERSION_STATUS]).to eq('TAKEN_FOR_MODERATION')
+    stubs.verify_stubbed_calls
+  end
+
+  it 'fails if moderation was not confirmed within the polling limit' do
+    ready
+    stubs.post("#{versions}/42/commit") { ok(nil) }
+    stubs.get("#{versions}?ids=42") { ok(content: [draft]) }
+    expect { described_class.run(resume) }.to raise_error(/не подтвердил отправку версии 42/)
+    expect(helper).to have_received(:sleep).exactly(12).times
+  end
+
+  it 'reports automated rejection as a failure' do
+    ready
+    stubs.post("#{versions}/42/commit") { ok(nil) }
+    stubs.get("#{versions}?ids=42") { ok(content: [draft.merge(versionStatus: 'AUTO_CHECK_FAILED')]) }
+    expect { described_class.run(resume) }.to raise_error(/AUTO_CHECK_FAILED/)
+    expect(context[:RUSTORE_VERSION_STATUS]).to eq('AUTO_CHECK_FAILED')
+  end
 end

@@ -157,6 +157,10 @@ describe Fastlane::Actions::RustoreAction do
         [200, json_headers, '{"code":"OK","body":{"versionId":42,"versionStatus":"DRAFT","publishType":"MANUAL"}}']
       end
       stubs.post("#{versions}/42/commit") { [200, json_headers, '{"code":"OK"}'] }
+      stubs.get("#{versions}?ids=42") do
+        [200, json_headers, '{"code":"OK","body":{"content":[{"versionId":42,"versionStatus":"AUTO_CHECK"}]}}']
+      end
+
       Tempfile.create(['app', ".#{extension}"]) do |file|
         file.write('test artifact')
         file.close

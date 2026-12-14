@@ -4,6 +4,7 @@ require_relative 'rustore_helper'
 module Fastlane
   module Helper
     class RustoreRelease
+      SUBMITTED = %w[AUTO_CHECK TAKEN_FOR_MODERATION MODERATION READY_FOR_PUBLICATION PARTIAL_ACTIVE ACTIVE].freeze
       CONTACT_FIELDS = %w[email website vkCommunity maxMessenger].freeze
       MAX_FILE_SIZE = 5 * (1024**3)
       # Leave enough of the 15 minute token lifetime for a complete polling cycle.
@@ -106,7 +107,10 @@ module Fastlane
         return @id if @draft_only
 
         verify_metadata
-        RustoreHelper.commit_version(token_for("отправка на модерацию"), @id, @package)
+        submit(token_for("отправка на модерацию"))
+        status = wait_for_submission
+        yield(@id, status)
+        UI.user_error!("RuStore отклонил отправку версии #{@id} или вернул неожиданный статус #{status}") unless SUBMITTED.include?(status)
         @id
       end
 
@@ -129,6 +133,21 @@ module Fastlane
         version = RustoreHelper.version_status(token_for("проверка загрузки"), @package, @id)
         message = "Не удалось подтвердить загрузку в черновик #{@id}. Текущий versionCode=#{version&.dig('versionCode')}. Проверьте версию перед повтором"
         raise FastlaneCore::Interface::FastlaneError.new, message, cause: nil
+      end
+
+      def submit(submission_token)
+        RustoreHelper.commit_version(submission_token, @id, @package)
+      rescue Faraday::ConnectionFailed, Faraday::TimeoutError
+        UI.important("Ответ на отправку версии #{@id} потерян. Проверяю статус без повторной отправки")
+      end
+
+      def wait_for_submission
+        RustoreHelper.poll_version do
+          version = RustoreHelper.version_status(token_for("проверка статуса"), @package, @id)
+          status = version&.dig('versionStatus')
+          return status if status && status != 'DRAFT'
+        end
+        UI.user_error!("RuStore не подтвердил отправку версии #{@id}. Проверьте её статус перед повторным запуском")
       end
     end
   end
