@@ -2,13 +2,18 @@ name: Publish Gem
 
 on:
   push:
-    branches:
-      - "*"
     tags:
       - v*
 
+permissions:
+  contents: read
+
 jobs:
+  test:
+    uses: ./.github/workflows/test.yml
+
   push:
+    needs: test
     name: Push gem to RubyGems.org
     runs-on: ubuntu-latest
 
@@ -25,8 +30,9 @@ jobs:
         with:
           bundler-cache: true
           bundler: latest
-          ruby-version: ruby
+          ruby-version: '4.0'
 
+      - name: Check release tag
+        run: bundle exec ruby -r ./lib/fastlane/plugin/rustore/version -e 'abort("Tag does not match gem version") unless ENV.fetch("GITHUB_REF_NAME") == "v#{Fastlane::Rustore::VERSION}"'
       - name: Release Gem
-        if: contains(github.ref, 'refs/tags/v')
         uses: rubygems/release-gem@v1

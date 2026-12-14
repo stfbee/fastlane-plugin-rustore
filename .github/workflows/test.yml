@@ -2,22 +2,34 @@ name: Test
 
 on:
   push:
+    branches: ['**']
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
 
 jobs:
   test:
     runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        ruby: ['3.3', '4.0']
     steps:
     - uses: actions/checkout@v7
     - name: Set up Ruby
       uses: ruby/setup-ruby@v1
       with:
-        ruby-version: '3.3'
+        ruby-version: ${{ matrix.ruby }}
         bundler: latest
         bundler-cache: true
     - name: Run tests
       run: bundle exec rake
+    - name: Build gem
+      run: bundle exec gem build fastlane-plugin-rustore.gemspec
     - name: Upload artifact
+      if: always()
       uses: actions/upload-artifact@v7
       with:
-        name: test-results
+        name: test-results-${{ matrix.ruby }}
         path: test-results
