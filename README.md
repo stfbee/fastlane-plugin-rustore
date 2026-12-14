@@ -34,13 +34,15 @@ draft_id = rustore(
 
 Для CI передайте фактический код сборки через `expected_version_code` или `RUSTORE_EXPECTED_VERSION_CODE`. Плагин ждёт подтверждения в [списке версий](https://www.rustore.ru/help/work-with-rustore-api/api-upload-publication-app/get-version-status) даже при потере ответа на загрузку. Он сверяет ID, статус `DRAFT` и код версии. Повторно файл не отправляется. Без ожидаемого кода потеря ответа завершает шаг ошибкой.
 
-## Переход с 0.3.0 на 0.4.0
+## Установка и переход на 0.5.0
 
 Укажите версию в `fastlane/Pluginfile` и запустите `bundle install`. Если в проекте остался fastlane на Faraday 1, обновите fastlane до версии с поддержкой Faraday 2.
 
 ```ruby
-gem "fastlane-plugin-rustore", "~> 0.4.0"
+gem "fastlane-plugin-rustore", "~> 0.5.0"
 ```
+
+При обновлении с 0.4.0 существующие вызовы менять не нужно. Для перехода с 0.3.0 проверьте параметры загрузки и публикации.
 
 - Имя `rustore_publish` из версии 0.3.0 сохранено. Оба action используют одни и те же параметры и проверки.
 - Для новой версии передайте один основной файл через `aab` или `gms_apk`. Одновременная передача обоих путей завершится ошибкой.
@@ -74,7 +76,7 @@ rustore(
 
 ## Управление версией после отправки
 
-В текущей ветке добавлены `rustore_version` и `partial_value`. В gem 0.4.0 их ещё нет. Во всех примерах ключи берутся из `RUSTORE_KEY_ID` и `RUSTORE_PRIVATE_KEY`.
+Команда `rustore_version` и параметр `partial_value` доступны с версии 0.5.0. Во всех примерах ключи берутся из `RUSTORE_KEY_ID` и `RUSTORE_PRIVATE_KEY`.
 
 Сохраните ID версии, который вернул `rustore`. Здесь `version_id` обозначает ID RuStore, а `expected_version_code` — код Android-сборки. Без `operation` выполняется только [проверка статуса](https://www.rustore.ru/help/work-with-rustore-api/api-upload-publication-app/get-version-status).
 
