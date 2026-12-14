@@ -11,18 +11,23 @@ describe Fastlane::Actions::RustoreAction do
     connection = helper.connection
     connection.adapter(:test, stubs)
     allow(helper).to receive(:connection).and_return(connection)
-    allow(described_class).to receive(:sleep)
+    allow(helper).to receive(:sleep)
   end
 
   describe 'draft_only' do
     let(:params) do
       { package_name: 'com.example.app', key_id: 'test-key', private_key: 'stubbed',
-        draft_only: true, aab: __FILE__, publish_type: 'MANUAL' }
+        draft_only: true, aab: artifact.path, publish_type: 'MANUAL' }
     end
 
+    let(:artifact) { Tempfile.new(['build', '.aab']) }
+
+    after { artifact.close! }
+
     before do
+      artifact.write('test artifact')
+      artifact.flush
       allow(helper).to receive(:get_token).and_return('test-token')
-      expect(described_class).not_to receive(:sleep)
       expect(helper).not_to receive(:commit_version)
     end
 
@@ -63,16 +68,16 @@ describe Fastlane::Actions::RustoreAction do
       expect { described_class.run(params) }.to raise_error(FastlaneCore::Interface::FastlaneError, /42.*Bad AAB/)
     end
 
-    it 'propagates connection failures when no expected code was supplied' do
+    it 'checks status but refuses to guess the version after a lost response without an expected code' do
       allow(helper).to receive(:create_draft).and_return(42)
       expect(helper).to receive(:upload_app).once.and_raise(Faraday::ConnectionFailed)
-      expect(helper).not_to receive(:drafts)
-      expect { described_class.run(params) }.to raise_error(Faraday::ConnectionFailed)
+      expect(helper).to receive(:version_status).with('test-token', 'com.example.app', 42).and_return('versionCode' => 9)
+      expect { described_class.run(params) }.to raise_error(FastlaneCore::Interface::FastlaneError, /42.*versionCode=9/)
     end
 
     it 'rejects invalid version checks before making any API call' do
       expect(helper).not_to receive(:get_token)
-      [{ expected_version_code: -1 }, { expected_version_code: 9, draft_only: false }].each do |options|
+      [{ expected_version_code: -1 }, { expected_version_code: 0 }].each do |options|
         expect { described_class.run(params.merge(options)) }.to raise_error(FastlaneCore::Interface::FastlaneError, /expected_version_code/)
       end
     end
@@ -134,6 +139,7 @@ describe Fastlane::Actions::RustoreAction do
         expect(JSON.parse(env.body)).to include('keyId' => 'test-key')
         [200, json_headers, '{"code":"OK","body":{"jwe":"test-token"}}']
       end
+      stubs.get("#{versions}?versionStatuses=DRAFT") { [200, json_headers, '{"code":"OK","body":{"content":[]}}'] }
       stubs.post(versions) do |env|
         expect(JSON.parse(env.body)).to eq('publishType' => 'MANUAL')
         [200, json_headers, '{"code":"OK","body":42}']
@@ -144,8 +150,13 @@ describe Fastlane::Actions::RustoreAction do
         expect(env.body.read).to include('name="file"', 'test artifact')
         [200, json_headers, '{"code":"OK"}']
       end
+      stubs.get("#{versions}?versionStatuses=DRAFT") do
+        [200, json_headers, '{"code":"OK","body":{"content":[{"versionId":42,"versionStatus":"DRAFT","versionCode":9}]}}']
+      end
+      stubs.get(details) do
+        [200, json_headers, '{"code":"OK","body":{"versionId":42,"versionStatus":"DRAFT","publishType":"MANUAL"}}']
+      end
       stubs.post("#{versions}/42/commit") { [200, json_headers, '{"code":"OK"}'] }
-
       Tempfile.create(['app', ".#{extension}"]) do |file|
         file.write('test artifact')
         file.close

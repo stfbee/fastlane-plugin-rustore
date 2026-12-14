@@ -9,10 +9,19 @@ describe Fastlane::Actions::RustoreAction, 'CI' do
   let(:artifact) { Tempfile.new(['app', '.apk']) }
   let(:params) do
     { package_name: 'com.example.ci', key_id: 'key', private_key: 'stubbed', gms_apk: artifact.path,
-      draft_only: true, publish_type: 'MANUAL' }
+      expected_version_code: 9, publish_type: 'MANUAL' }
   end
+  let(:resume) { params.except(:gms_apk).merge(draft_id: 42) }
+  let(:draft) { { versionId: 42, versionStatus: 'DRAFT', publishType: 'MANUAL', versionCode: 9 } }
+  let(:context) { Fastlane::Actions.lane_context }
+
   def ok(body)
     [200, headers, JSON.generate(code: 'OK', body: body)]
+  end
+
+  def ready
+    stubs.get(details) { ok(draft) }
+    stubs.get("#{versions}?versionStatuses=DRAFT") { ok(content: [draft]) }
   end
 
   before do
@@ -27,10 +36,54 @@ describe Fastlane::Actions::RustoreAction, 'CI' do
 
   after { artifact.close! }
 
+  it 'rejects invalid options before authentication' do
+    expect(helper).not_to receive(:get_token)
+    [
+      { gms_apk: nil }, { gms_apk: __FILE__ }, { aab: artifact.path }, { changelog_path: 'missing.txt' },
+      { package_name: '../other' }, { publish_type: nil }, { publish_type: 'DELAYED' },
+      { draft_id: 42 }, { draft_id: 42, gms_apk: nil, expected_version_code: nil },
+      { developer_contacts: { wrong: 'field' } }
+    ].each do |override|
+      expect { described_class.run(params.merge(override)) }.to raise_error(FastlaneCore::Interface::FastlaneError)
+    end
+  end
+
+  it 'validates the UTF-8 changelog length in characters before authentication' do
+    expect(helper).not_to receive(:get_token)
+    Tempfile.create('changes') do |file|
+      File.write(file.path, 'я' * 5000)
+      expect(helper.read_changelog(file.path).size).to eq(5000)
+      File.write(file.path, 'я' * 5001)
+      expect { described_class.run(params.merge(changelog_path: file.path)) }.to raise_error(/5000/)
+    end
+  end
+
+  it 'does not race another release of the same package' do
+    expect(helper).not_to receive(:get_token)
+    File.open(File.join(Dir.tmpdir, 'fastlane-rustore-com.example.ci.lock'), 'a') do |lock|
+      lock.flock(File::LOCK_EX)
+      expect { described_class.run(params) }.to raise_error(/Уже выполняется/)
+    end
+  end
+
+  it 'refuses a pre-existing draft even for moderation' do
+    stubs.get("#{versions}?versionStatuses=DRAFT") { ok(content: [draft]) }
+    expect { described_class.run(params) }.to raise_error(/уже есть черновик 42/)
+  end
+
   it 'never adopts a conflicting draft from a message' do
     stubs.get(versions) { ok(content: []) }
     stubs.post(versions) { [400, headers, '{"code":"error","message":"You already have draft version with ID = 42"}'] }
     expect { described_class.run(params) }.to raise_error(/HTTP 400.*trace-1234/)
+    expect(context[:RUSTORE_VERSION_ID]).to be_nil
+  end
+
+  it 'checks for drafts after creation times out but never uploads to an unconfirmed ID' do
+    stubs.get(versions) { ok(content: []) }
+    stubs.post(versions) { raise Faraday::TimeoutError }
+    stubs.get(versions) { ok(content: [draft]) }
+    expect { described_class.run(params) }.to raise_error(/не подтвердил создание.*42/)
+    stubs.verify_stubbed_calls
   end
 
   it 'does not accept an invalid ID in a successful response' do
@@ -74,6 +127,13 @@ describe Fastlane::Actions::RustoreAction, 'CI' do
     expect { described_class.run(params) }.to raise_error(/авторизация.*HTTP 200/)
   end
 
+  it 'reports the operation and ID on transport errors without printing the exception payload' do
+    stubs.get(details) { raise Faraday::ConnectionFailed, 'secret-token' }
+    expect { described_class.run(resume) }.to raise_error(/42.*метаданных.*ConnectionFailed/) do |error|
+      expect(error.full_message).not_to include('secret-token')
+    end
+  end
+
   it 'rejects a malformed key locally without exposing it' do
     allow(helper).to receive(:get_token).and_call_original
     expect(helper).not_to receive(:connection)
@@ -89,5 +149,33 @@ describe Fastlane::Actions::RustoreAction, 'CI' do
     expect { described_class.run(params) }.to raise_error(/загрузка apk.*42.*HTTP 400.*Bad APK.*trace-1234/) do |error|
       expect(error.message).not_to match(/secret-token|\n/)
     end
+    expect(context[:RUSTORE_VERSION_ID]).to eq(42)
+  end
+
+  it 'resumes a matching draft without posting data' do
+    ready
+    expect(described_class.run(resume.merge(draft_only: true))).to eq(42)
+    expect(context[:RUSTORE_VERSION_STATUS]).to eq('DRAFT')
+    stubs.verify_stubbed_calls
+  end
+
+  it 'does not use a different ID, a stale draft or mismatched metadata' do
+    [{ versionId: 43 }, { versionStatus: 'ACTIVE' }, { publishType: 'INSTANTLY' }].each do |override|
+      stubs.get(details) { ok(draft.merge(override)) }
+      expect { described_class.run(resume) }.to raise_error(FastlaneCore::Interface::FastlaneError)
+    end
+  end
+
+  it 'checks the requested contacts and changelog without rewriting them' do
+    stubs.get(details) { ok(draft.merge(developerContacts: { email: 'ci@example.com' }, whatsNew: 'other')) }
+    options = resume.merge(changelog_path: artifact.path, developer_contacts: { email: 'ci@example.com' })
+    expect { described_class.run(options) }.to raise_error(/whatsNew/)
+    expect { described_class.run(resume.merge(developer_contacts: { email: 'wrong@example.com' })) }.to raise_error(/developerContacts/)
+  end
+
+  it 'fails the lane on a rejected commit even with HTTP 200' do
+    ready
+    stubs.post("#{versions}/42/commit") { [200, headers, '{"code":"error","message":"Rejected"}'] }
+    expect { described_class.run(resume) }.to raise_error(/42.*HTTP 200.*Rejected.*trace-1234/)
   end
 end

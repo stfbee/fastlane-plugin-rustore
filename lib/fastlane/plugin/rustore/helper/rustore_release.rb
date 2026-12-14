@@ -1,0 +1,135 @@
+require 'tmpdir'
+require_relative 'rustore_helper'
+
+module Fastlane
+  module Helper
+    class RustoreRelease
+      CONTACT_FIELDS = %w[email website vkCommunity maxMessenger].freeze
+      MAX_FILE_SIZE = 5 * (1024**3)
+      # Leave enough of the 15 minute token lifetime for a complete polling cycle.
+      REFRESH_AFTER = 12 * 60
+
+      def initialize(params)
+        @params = params
+        @package = params[:package_name]
+        @id = params[:draft_id]
+        @expected_code = params[:expected_version_code]
+        @draft_only = params[:draft_only]
+        @file = params[:aab] || params[:gms_apk]
+        validate_options
+        @metadata = metadata
+      end
+
+      def run(&report)
+        # Shared CI runners also need a concurrency group per package.
+        path = File.join(Dir.tmpdir, "fastlane-rustore-#{@package}.lock")
+        File.open(path, File::RDWR | File::CREAT, 0o600) do |lock|
+          UI.user_error!("Уже выполняется загрузка для #{@package}") unless lock.flock(File::LOCK_EX | File::LOCK_NB)
+          process_version(&report)
+        end
+      rescue Faraday::Error => e
+        location = [@package, @id].compact.join("/")
+        message = "RuStore #{location}, #{@operation} — #{e.class}. Проверьте состояние версии перед повторным запуском"
+        raise FastlaneCore::Interface::FastlaneError.new, message, cause: nil
+      end
+
+      private
+
+      def validate_options
+        unless @package.to_s.match?(/\A[a-zA-Z]\w*(?:\.[a-zA-Z]\w*)+\z/)
+          UI.user_error!("Некорректный package_name")
+        end
+        type = @params[:publish_type]
+        unless (@draft_only && type.nil?) || %w[MANUAL INSTANTLY].include?(type)
+          UI.user_error!("Укажите publish_type MANUAL или INSTANTLY")
+        end
+        if @expected_code && !@expected_code.positive?
+          UI.user_error!("expected_version_code должен быть положительным")
+        end
+        @id ? validate_resume : validate_file
+      end
+
+      def validate_resume
+        UI.user_error!("Для draft_id нужен положительный ID и expected_version_code") unless @id.positive? && @expected_code
+        UI.user_error!("При draft_id не указывайте aab или gms_apk. Используется уже загруженный файл") if @file
+      end
+
+      def validate_file
+        UI.user_error!("Укажите только один файл aab или gms_apk") if [@params[:aab], @params[:gms_apk]].compact.size > 1
+        extension = @params[:aab] ? '.aab' : '.apk'
+        size = File.size?(@file.to_s)
+        unless File.extname(@file.to_s).downcase == extension && File.file?(@file) && File.readable?(@file) && size
+          UI.user_error!("Укажите доступный непустой файл aab или gms_apk с правильным расширением")
+        end
+        UI.user_error!("Размер файла превышает 5 ГБ") if size > MAX_FILE_SIZE
+      end
+
+      def developer_contacts
+        return unless @params[:developer_contacts]
+
+        contacts = @params[:developer_contacts].transform_keys(&:to_s)
+        if contacts.empty? || contacts.any? { |key, value| !CONTACT_FIELDS.include?(key) || !value.kind_of?(String) || value.strip.empty? }
+          UI.user_error!("Проверьте поля developer_contacts")
+        end
+        contacts
+      end
+
+      def metadata
+        changelog = RustoreHelper.read_changelog(@params[:changelog_path]) if @params[:changelog_path]
+        { 'publishType' => @params[:publish_type], 'whatsNew' => changelog, 'developerContacts' => developer_contacts }.compact
+      end
+
+      def token_for(operation)
+        now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        if !@token || now >= @refresh_at
+          @operation = "авторизация"
+          @token = RustoreHelper.get_token(key_id: @params[:key_id], private_key: @params[:private_key])
+          @refresh_at = now + REFRESH_AFTER
+        end
+        @operation = operation
+        @token
+      end
+
+      def process_version
+        if @id
+          verify_metadata
+          yield(@id, 'DRAFT')
+        else
+          @id = RustoreHelper.create_draft(token_for("создание черновика"), @package, @metadata)
+          yield(@id, 'DRAFT')
+          upload(token_for("загрузка файла"))
+        end
+
+        if @expected_code || !@draft_only
+          RustoreHelper.wait_for_version_code(token_for("проверка versionCode"), @package, @id, @expected_code)
+        end
+        return @id if @draft_only
+
+        verify_metadata
+        RustoreHelper.commit_version(token_for("отправка на модерацию"), @id, @package)
+        @id
+      end
+
+      def verify_metadata
+        version = RustoreHelper.version_details(token_for("проверка метаданных"), @package, @id)
+        UI.user_error!("Версия #{@id} не является черновиком") unless version["versionStatus"] == "DRAFT"
+        @metadata.each do |key, expected|
+          actual = version[key]
+          actual = actual.slice(*expected.keys) if key == 'developerContacts' && actual.kind_of?(Hash)
+          UI.user_error!("В черновике #{@id} не совпадает поле #{key}") unless expected == actual
+        end
+      end
+
+      def upload(upload_token)
+        RustoreHelper.upload_app(upload_token, @id, @file, @package, aab: !@params[:aab].nil?)
+      rescue Faraday::ConnectionFailed, Faraday::TimeoutError
+        UI.important("Ответ на загрузку потерян. Проверяю черновик #{@id} без повторной загрузки")
+        return if @expected_code
+
+        version = RustoreHelper.version_status(token_for("проверка загрузки"), @package, @id)
+        message = "Не удалось подтвердить загрузку в черновик #{@id}. Текущий versionCode=#{version&.dig('versionCode')}. Проверьте версию перед повтором"
+        raise FastlaneCore::Interface::FastlaneError.new, message, cause: nil
+      end
+    end
+  end
+end

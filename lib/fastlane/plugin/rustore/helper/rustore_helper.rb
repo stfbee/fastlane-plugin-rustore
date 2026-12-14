@@ -75,8 +75,10 @@ module Fastlane
       end
 
       def self.read_changelog(path)
-        changelog = File.read(path)
-        UI.user_error!("Файл 'Что нового?' содержит более 500 символов") if changelog.length > 500
+        UI.user_error!("Укажите доступный файл changelog_path") unless File.file?(path) && File.readable?(path)
+        changelog = File.read(path, encoding: 'UTF-8')
+        UI.user_error!("Для changelog_path нужен текст в UTF-8") unless changelog.valid_encoding?
+        UI.user_error!("Файл 'Что нового?' содержит более 5000 символов") if changelog.length > 5000
         changelog
       end
 
@@ -97,18 +99,26 @@ module Fastlane
         versions(token, package_name, { versionStatuses: 'DRAFT' }, "список черновиков")
       end
 
-      def self.create_draft(token, package_name, publish_type, changelog_path, draft_only: false, developer_contacts: nil)
-        if draft_only && !drafts(token, package_name).empty?
-          UI.user_error!("У #{package_name} уже есть черновик")
-        end
+      def self.version_status(token, package_name, id)
+        versions(token, package_name, { ids: id }, "статус версии #{id}").find { |v| v["versionId"] == id }
+      end
 
-        changelog = read_changelog(changelog_path) if changelog_path
+      def self.create_draft(token, package_name, metadata)
+        existing = drafts(token, package_name)
+        unless existing.empty?
+          UI.user_error!("У #{package_name} уже есть черновик #{existing.first['versionId']}. Для проверки загруженной версии явно укажите draft_id")
+        end
         url = "/public/v1/application/#{package_name}/version"
-        response = connection.post(url) do |req|
-          req.headers['Public-Token'] = token
-          req.body = { publishType: publish_type, whatsNew: changelog, developerContacts: developer_contacts }.compact
+        begin
+          response = connection.post(url) do |req|
+            req.headers['Public-Token'] = token
+            req.body = metadata
+          end
+        rescue Faraday::ConnectionFailed, Faraday::TimeoutError
+          ids = drafts(token, package_name).map { |v| v["versionId"] }
+          message = "RuStore не подтвердил создание черновика для #{package_name}. Найденные ID #{ids.inspect}. Проверьте их перед повторным запуском"
+          raise FastlaneCore::Interface::FastlaneError.new, message, cause: nil
         end
-
         response_body(response, "создание черновика") { |id| id.kind_of?(Integer) && id.positive? }
       end
 
@@ -131,21 +141,29 @@ module Fastlane
         response_body(response, "загрузка #{extension} в черновик #{draft_id}")
       end
 
+      def self.poll_version
+        deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 120
+        13.times do |attempt|
+          remaining = deadline - Process.clock_gettime(Process::CLOCK_MONOTONIC)
+          break if remaining <= 0
+
+          sleep([remaining, 10].min) unless attempt.zero?
+          yield
+        end
+      end
+
       def self.wait_for_version_code(token, package_name, draft_id, expected_code)
         # RuStore can finish processing the file after the upload connection closes.
-        13.times do |attempt|
-          sleep(10) unless attempt.zero?
+        poll_version do
           draft = drafts(token, package_name).find { |v| v["versionId"] == draft_id && v["versionStatus"] == "DRAFT" }
-          next unless draft
-
-          code = Integer(draft["versionCode"].to_s, 10, exception: false)
+          code = Integer(draft&.dig("versionCode").to_s, 10, exception: false)
           next unless code&.positive?
 
-          return draft if code == expected_code
+          return draft if expected_code.nil? || code == expected_code
 
           UI.user_error!("В черновике #{draft_id} versionCode=#{code}, ожидался #{expected_code}")
         end
-        UI.user_error!("RuStore не подтвердил versionCode=#{expected_code} в черновике #{draft_id}. Проверьте его перед повторной загрузкой")
+        UI.user_error!("RuStore не подтвердил versionCode в черновике #{draft_id}. Проверьте его перед повторной загрузкой")
       end
 
       def self.version_details(token, package_name, version_id)
