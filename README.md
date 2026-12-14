@@ -2,6 +2,17 @@
 
 [![fastlane Plugin Badge](https://rawcdn.githack.com/fastlane/fastlane/master/fastlane/assets/plugin-badge.svg)](https://rubygems.org/gems/fastlane-plugin-rustore) [![stability-wip](https://img.shields.io/badge/stability-wip-lightgrey.svg)](https://github.com/mkenney/software-guides/blob/master/STABILITY-BADGES.md#work-in-progress)
 
+## Выбор сценария
+
+| Цель | Параметры `rustore` | Что произойдёт после одобрения |
+| --- | --- | --- |
+| Только загрузка | `draft_only: true` | Проверка не запускается |
+| Автоматический выпуск | `draft_only: false, publish_type: "INSTANTLY"` | RuStore выпустит версию |
+| Ручной выпуск | `draft_only: false, publish_type: "MANUAL"` | Версия будет ждать публикации |
+| Выпуск по расписанию | `draft_only: false, publish_type: "DELAYED", publish_date_time: …` | Публикацией управляет RuStore по заданной дате |
+
+Успех шага отправки означает, что RuStore принял версию на проверку. Финальный статус можно узнать позже по ID. При продолжении существующего черновика укажите тот же режим публикации, с которым он был создан.
+
 ## Загрузка в черновик
 
 Для версии из этой ветки нужны Ruby 3.3+ и fastlane с Faraday 2. Проверьте, что Ruby/OpenSSL доверяет [цепочке сертификатов RuStore](https://www.rustore.ru/help/developers/monetization/payment-callback/Preparing-the-server-for-RuStore%20API) для `public-api-m.rustore.ru`. Ключу нужны права на чтение статусов, создание черновика и загрузку файла.
@@ -60,6 +71,45 @@ rustore(
 ```
 
 При продолжении также уберите `RUSTORE_HMS_APK`. Если файл отсутствует, дождитесь обработки или проверьте черновик вручную. Плагин не удаляет и не заменяет его автоматически. В консоли RuStore файл может стать виден только после отправки на модерацию.
+
+## Управление версией после отправки
+
+В текущей ветке добавлены `rustore_version` и `partial_value`. В gem 0.4.0 их ещё нет. Во всех примерах ключи берутся из `RUSTORE_KEY_ID` и `RUSTORE_PRIVATE_KEY`.
+
+Сохраните ID версии, который вернул `rustore`. Здесь `version_id` обозначает ID RuStore, а `expected_version_code` — код Android-сборки. Без `operation` выполняется только [проверка статуса](https://www.rustore.ru/help/work-with-rustore-api/api-upload-publication-app/get-version-status).
+
+```ruby
+target = {
+  package_name: "com.example.app",
+  version_id: Integer(ENV.fetch("RUSTORE_VERSION_ID"), 10),
+  expected_version_code: 9
+}
+status = rustore_version(**target)
+```
+
+Для [ручного выпуска](https://www.rustore.ru/help/work-with-rustore-api/api-upload-publication-app/manual-publishing) запустите отдельный шаг, когда версия `MANUAL` перейдёт в `READY_FOR_PUBLICATION`.
+
+```ruby
+rustore_version(**target, operation: "publish")
+```
+
+Для поэтапного выпуска задайте начальную долю при создании версии. Например, автоматическая публикация для 5% пользователей после модерации выглядит так.
+
+```ruby
+version_id = rustore(
+  package_name: "com.example.app", aab: "app-release.aab",
+  expected_version_code: 9, draft_only: false,
+  publish_type: "INSTANTLY", partial_value: 5
+)
+```
+
+При `PARTIAL_ACTIVE` можно [увеличить долю](https://www.rustore.ru/help/work-with-rustore-api/api-upload-publication-app/publishing-change-settings). Передайте в `target` ID этой версии.
+
+```ruby
+rustore_version(**target, operation: "rollout", partial_value: 25)
+```
+
+Доступны 5, 10, 25, 50, 75 и 100%. Начальную долю можно задать для `INSTANTLY` и `MANUAL`. Для завершения раскатки выберите 100%. Плагин дождётся `ACTIVE`. Если ответ на изменение потерян, плагин проверит результат чтением без повторного POST.
 
 ## Запуск в CI
 
