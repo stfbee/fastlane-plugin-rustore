@@ -21,41 +21,60 @@ draft_id = rustore(
 )
 ```
 
-Для CI укажите в `expected_version_code` или `RUSTORE_EXPECTED_VERSION_CODE` фактический versionCode сборки. Параметр доступен только при `draft_only: true`. Плагин проверяет код в созданном черновике до 13 раз с интервалом 10 секунд, в том числе при обрыве связи или таймауте загрузки. Файл отправляется один раз. Если код не подтвердился или API вернул ошибку, шаг завершается с ошибкой. Без этого параметра для успеха нужен ответ RuStore об успешной загрузке.
+Для CI передайте фактический код сборки через `expected_version_code` или `RUSTORE_EXPECTED_VERSION_CODE`. Плагин ждёт подтверждения в [списке версий](https://www.rustore.ru/help/work-with-rustore-api/api-upload-publication-app/get-version-status) даже при потере ответа на загрузку. Он сверяет ID, статус `DRAFT` и код версии. Повторно файл не отправляется. Без ожидаемого кода потеря ответа завершает шаг ошибкой.
 
-При существующем черновике запуск с `draft_only: true` завершится с ошибкой. Запускайте загрузки для одного пакета последовательно. При сбое после создания черновика его ID останется в логе. Удаление выполняется отдельно. В консоли RuStore файл может стать виден только после отправки на модерацию.
+## Переход на новую версию
 
-По умолчанию `draft_only: false` — после загрузки action отправляет версию на модерацию. `publish_type: "MANUAL"` управляет публикацией после одобрения.
+Пока изменения не выпущены, подключите локальный репозиторий в `fastlane/Pluginfile` и запустите `bundle install`. Версия 0.3.0 из RubyGems имеет другой набор параметров.
 
-## Поехали
+```ruby
+gem "fastlane-plugin-rustore", path: "/path/to/fastlane-plugin-rustore"
+```
 
-Для начала добавь плагин в ваш fastlane проект:
+- Для новой версии передайте один файл через `aab` или `gms_apk`. Одновременная передача обоих путей завершится ошибкой.
+- Для отправки на модерацию укажите `draft_only: false` (по умолчанию) и обязательно выберите `publish_type`. При `MANUAL` после одобрения нужна ручная публикация, при `INSTANTLY` приложение выйдет автоматически. Режим `DELAYED` пока не поддерживается.
+- `changelog_path` указывает на UTF-8 файл «Что нового?» длиной до 5000 символов. Если контакты ещё не заполнены, в `developer_contacts` передайте хотя бы одно поле из `email`, `website`, `vkCommunity`, `maxMessenger`.
+- Храните `RUSTORE_KEY_ID` и `RUSTORE_PRIVATE_KEY` в секретах CI. Приватный ключ передавайте в Base64.
+
+Перед отправкой на модерацию плагин дожидается положительного кода версии и сверяет тип публикации и переданные метаданные. После отправки он проверяет статус по ID. При потере ответа на отправку выполняются только запросы чтения. Каждая проверка состояния занимает до 13 запросов с интервалом до 10 секунд. Истечение времени ожидания, отказ API или отрицательный статус завершают шаг ошибкой.
+
+Action возвращает числовой ID версии. В Fastlane он также доступен через `lane_context[SharedValues::RUSTORE_VERSION_ID]`. Последний подтверждённый статус доступен через `lane_context[SharedValues::RUSTORE_VERSION_STATUS]`. Например, `AUTO_CHECK` означает начало автоматической проверки. Решение модератора может измениться позднее.
+
+## Повторный запуск
+
+При существующем черновике создание новой версии останавливается. Если при создании оборвалась связь, проверьте найденные ID и выберите нужный черновик. Для продолжения с уже загруженным файлом укажите `draft_id` и `expected_version_code`. Уберите параметры файлов и переменные `RUSTORE_AAB`, `RUSTORE_GMS_APK`. Переданные метаданные сверяются с [данными черновика](https://www.rustore.ru/help/work-with-rustore-api/api-upload-publication-app/app-version-detail). Этот пример только проверяет черновик.
+
+```ruby
+rustore(
+  package_name: "com.example.app",
+  key_id: ENV.fetch("RUSTORE_KEY_ID"),
+  private_key: ENV.fetch("RUSTORE_PRIVATE_KEY"),
+  draft_id: Integer(ENV.fetch("RUSTORE_DRAFT_ID"), 10),
+  expected_version_code: Integer(ENV.fetch("RUSTORE_EXPECTED_VERSION_CODE"), 10),
+  draft_only: true,
+  publish_type: "MANUAL"
+)
+```
+
+Если файл отсутствует, дождитесь обработки или проверьте черновик вручную. Плагин не удаляет и не заменяет его автоматически. В консоли RuStore файл может стать виден только после отправки на модерацию.
+
+## Запуск в CI
+
+Плагин блокирует параллельные запуски для одного пакета в общем временном каталоге. Для разных машин настройте общую очередь по имени пакета. Например, в GitHub Actions для всех workflow одного приложения используйте одинаковую группу.
+
+```yaml
+concurrency:
+  group: rustore-com.example.app
+  cancel-in-progress: false
+```
+
+Для проверки TLS из рабочего окружения выполните команду ниже. Она не использует ключи. Для корневого URL допустим HTTP 404. При ошибке проверки сертификата настройте доверенный CA в Ruby/OpenSSL.
 
 ```bash
-fastlane add_plugin rustore
+bundle exec ruby -rfastlane -rfastlane/plugin/rustore -e 'puts Fastlane::Helper::RustoreHelper.connection.head("/").status'
 ```
 
-После чего в каком-нибудь лейне дергай экшен плагина:
-
-```
-    rustore(
-        aab: "../../app-release.aab",
-        gms_apk: "../../app-release.apk",
-        package_name: "com.example.example",
-        publish_type: "MANUAL",
-        key_id: "123123",
-        private_key: ENV.fetch("RUSTORE_PRIVATE_KEY"),
-        changelog_path: "./metadata/android/ru-RU/changelogs/default.txt"
-    )
-```
-
-- `aab` - путь до .aab (если указан, то вместо gms_apk будет загружен только aab)
-- `gms_apk` - путь до .apk, который лучше скачать с гугл плея, у фастлейна даже есть для этого [инструмент](https://docs.fastlane.tools/actions/download_from_play_store/)
-- `package_name` - название пакета
-- `publish_type` - тип публикации (MANUAL - ручная, DELAYED - отложенная, INSTANTLY - автоматическая после модерации). По умолчанию - INSTANTLY
-- `key_id` и `private_key` — ID и закрытый ключ из RuStore Консоли
-- `developer_contacts` — контакты версии. Если они ещё не заполнены, передайте хотя бы одно поле из `email`, `website`, `vkCommunity`, `maxMessenger`
-- `changelog_path` - путь до текстового файла с текстом Что нового? (должен быть не более 500 символов)
+В репозитории плагина `bundle exec rake` запускает автономные тесты и RuboCop. Ручной запуск `bundle exec fastlane test` с переменными из `run_spec.example.sh` создаёт реальный черновик и оставляет его в RuStore. Используйте отдельное тестовое приложение. Для работы интеграции с правами на модерацию нужны также доступы к чтению деталей версии и отправке на проверку.
 
 ## Ссылочки
 

@@ -1,3 +1,8 @@
+desc "Загрузить сборку в новый черновик RuStore без отправки на модерацию"
 lane :test do
-  rustore
+  rustore(
+    draft_only: true,
+    publish_type: "MANUAL",
+    expected_version_code: Integer(ENV.fetch("RUSTORE_EXPECTED_VERSION_CODE"), 10)
+  )
 end
